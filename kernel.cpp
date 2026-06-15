@@ -1,0 +1,401 @@
+#include <stdint.h>
+#include <hls_stream.h>
+#include <hls_vector.h>
+
+#define CHUNK_START (1 << 0)
+#define CHUNK_END (1 << 1)
+#define PARENT (1 << 2)
+#define ROOT (1 << 3)
+
+const int NUM_ENGINES = 4; // 총 PE 쌍 개수
+const int CHUNKS_PER_ENGINE = 32; // 엔진당 한 pass에 처리하는 청크 수
+const int BLOCKS_PER_CHUNK = 16; // 청크 당 블락 수 
+
+typedef hls::vector<uint32_t, 16> block_vec_t;
+typedef hls::vector<uint32_t, 8>  cv_vec_t;
+
+struct internal_pkt {
+    block_vec_t data;
+    uint32_t    chunk_idx;
+    uint32_t    flags;
+};
+
+static const uint32_t IV[8] = {
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+};
+
+inline static uint32_t rotate_right(uint32_t x, int n) {
+    #pragma HLS INLINE
+    return (x >> n) | (x << (32 - n));
+}
+
+inline static void g(uint32_t &a, uint32_t &b, uint32_t &c, uint32_t &d, uint32_t mx, uint32_t my) {
+    #pragma HLS INLINE
+    a = a + b + mx;
+    d = rotate_right(d ^ a, 16);
+    c = c + d;
+    b = rotate_right(b ^ c, 12);
+    a = a + b + my;
+    d = rotate_right(d ^ a, 8);
+    c = c + d;
+    b = rotate_right(b ^ c, 7);
+}
+
+inline static void round_function(
+    uint32_t &s0, uint32_t &s1, uint32_t &s2, uint32_t &s3,
+    uint32_t &s4, uint32_t &s5, uint32_t &s6, uint32_t &s7,
+    uint32_t &s8, uint32_t &s9, uint32_t &s10, uint32_t &s11,
+    uint32_t &s12, uint32_t &s13, uint32_t &s14, uint32_t &s15,
+    uint32_t m0, uint32_t m1, uint32_t m2, uint32_t m3,
+    uint32_t m4, uint32_t m5, uint32_t m6, uint32_t m7,
+    uint32_t m8, uint32_t m9, uint32_t m10, uint32_t m11,
+    uint32_t m12, uint32_t m13, uint32_t m14, uint32_t m15) {
+    
+    #pragma HLS INLINE
+    
+    // Mix the columns.
+    g(s0, s4, s8, s12, m0, m1);
+    g(s1, s5, s9, s13, m2, m3);
+    g(s2, s6, s10, s14, m4, m5);
+    g(s3, s7, s11, s15, m6, m7);
+    
+    // Mix the diagonals.
+    g(s0, s5, s10, s15, m8, m9);
+    g(s1, s6, s11, s12, m10, m11);
+    g(s2, s7, s8, s13, m12, m13);
+    g(s3, s4, s9, s14, m14, m15);
+}
+
+inline static void permute(
+    uint32_t &m0, uint32_t &m1, uint32_t &m2, uint32_t &m3,
+    uint32_t &m4, uint32_t &m5, uint32_t &m6, uint32_t &m7,
+    uint32_t &m8, uint32_t &m9, uint32_t &m10, uint32_t &m11,
+    uint32_t &m12, uint32_t &m13, uint32_t &m14, uint32_t &m15) {
+    
+    #pragma HLS INLINE
+    
+    uint32_t p0 = m2;   uint32_t p1 = m6;   uint32_t p2 = m3;   uint32_t p3 = m10;
+    uint32_t p4 = m7;   uint32_t p5 = m0;   uint32_t p6 = m4;   uint32_t p7 = m13;
+    uint32_t p8 = m1;   uint32_t p9 = m11;  uint32_t p10 = m12; uint32_t p11 = m5;
+    uint32_t p12 = m9;  uint32_t p13 = m14; uint32_t p14 = m15; uint32_t p15 = m8;
+
+    m0 = p0; m1 = p1; m2 = p2;   m3 = p3;
+    m4 = p4; m5 = p5; m6 = p6;   m7 = p7;
+    m8 = p8; m9 = p9; m10 = p10; m11 = p11;
+    m12 = p12; m13 = p13; m14 = p14; m15 = p15;
+}
+
+inline static void compress(const uint32_t chaining_value[8],
+                            const uint32_t block_words[16], uint64_t counter,
+                            uint32_t block_len, uint32_t flags,
+                            uint32_t out[16]) {
+    #pragma HLS INLINE
+    
+    // separate state matrix
+    uint32_t s0 = chaining_value[0]; uint32_t s1 = chaining_value[1];
+    uint32_t s2 = chaining_value[2]; uint32_t s3 = chaining_value[3];
+    uint32_t s4 = chaining_value[4]; uint32_t s5 = chaining_value[5];
+    uint32_t s6 = chaining_value[6]; uint32_t s7 = chaining_value[7];
+    
+    uint32_t s8 = IV[0];  uint32_t s9 = IV[1];
+    uint32_t s10 = IV[2]; uint32_t s11 = IV[3];
+    
+    uint32_t s12 = (uint32_t)counter;
+    uint32_t s13 = (uint32_t)(counter >> 32);
+    uint32_t s14 = block_len;
+    uint32_t s15 = flags;
+
+    // separate one block
+    uint32_t m0 = block_words[0]; uint32_t m1 = block_words[1];
+    uint32_t m2 = block_words[2]; uint32_t m3 = block_words[3];
+    uint32_t m4 = block_words[4]; uint32_t m5 = block_words[5];
+    uint32_t m6 = block_words[6]; uint32_t m7 = block_words[7];
+    uint32_t m8 = block_words[8]; uint32_t m9 = block_words[9];
+    uint32_t m10 = block_words[10]; uint32_t m11 = block_words[11];
+    uint32_t m12 = block_words[12]; uint32_t m13 = block_words[13];
+    uint32_t m14 = block_words[14]; uint32_t m15 = block_words[15];
+
+    // 7 Rounds
+    round_function(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    permute(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    
+    round_function(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    permute(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    
+    round_function(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    permute(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    
+    round_function(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    permute(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    
+    round_function(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    permute(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    
+    round_function(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    permute(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    
+    round_function(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+
+    // final XOR
+    s0 ^= s8; s8 ^= chaining_value[0];
+    s1 ^= s9; s9 ^= chaining_value[1];
+    s2 ^= s10; s10 ^= chaining_value[2];
+    s3 ^= s11; s11 ^= chaining_value[3];
+    s4 ^= s12; s12 ^= chaining_value[4];
+    s5 ^= s13; s13 ^= chaining_value[5];
+    s6 ^= s14; s14 ^= chaining_value[6];
+    s7 ^= s15; s15 ^= chaining_value[7];
+
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+    out[4] = s4; out[5] = s5; out[6] = s6; out[7] = s7;
+    out[8] = s8; out[9] = s9; out[10] = s10; out[11] = s11;
+    out[12] = s12; out[13] = s13; out[14] = s14; out[15] = s15;
+}
+
+void parent_cv(const cv_vec_t& left, const cv_vec_t& right, uint32_t flags, cv_vec_t& out_cv) {
+    #pragma HLS INLINE OFF //for resource saving. not allowed to copy too many compress
+
+    uint32_t block_words[16];
+    #pragma HLS ARRAY_PARTITION variable=block_words complete
+
+    for (int i = 0; i < 8; i++) {
+        #pragma HLS UNROLL
+        block_words[i] = left[i];
+    }
+
+    for (int i = 0; i < 8; i++) {
+        #pragma HLS UNROLL        
+        block_words[i + 8] = right[i];
+    }
+
+    uint32_t out16[16];
+    #pragma HLS ARRAY_PARTITION variable=out16 complete
+    compress(IV, block_words, 0, 64, PARENT | flags, out16);
+
+    for (int i = 0; i < 8; i++){
+        #pragma HLS UNROLL        
+        out_cv[i] = out16[i];
+    }
+}
+
+void dispatcher_pe(const block_vec_t* ext_mem, hls::stream<internal_pkt>& out_fifo, uint32_t chunk_offset) {
+// 멀리 떨어져있는 같은 idx를 가지는 블락들을 FIFO로 전송해주기 위해서, 다 모으고 보내줘야 할 듯.
+    block_vec_t local_buffer[512];
+
+    for (int i = 0; i < 512; i++) {
+        #pragma HLS PIPELINE II=1
+        local_buffer[i] = ext_mem[i];
+    }
+
+    // for interleaving dispatching
+    for (int i = 0; i < 512; i++) {
+        #pragma HLS PIPELINE II=1
+        
+        int block_idx = i / 32; 
+        int chunk_idx = i % 32;
+        
+        int local_addr = (chunk_idx * 16) + block_idx;
+        
+        internal_pkt pkt;
+        pkt.data = local_buffer[local_addr]; 
+        pkt.chunk_idx = chunk_offset + chunk_idx;
+        
+        pkt.flags = 0;
+        if (block_idx == 0)  pkt.flags |= CHUNK_START;
+        if (block_idx == 15) pkt.flags |= CHUNK_END;
+        
+        out_fifo.write(pkt);
+    }
+}
+
+void comp_pe(hls::stream<internal_pkt>& in_fifo, hls::stream<cv_vec_t>& out_cv_fifo) {
+    cv_vec_t cv_mem[32];
+    // array for temporary cv
+
+    for (int i = 0; i < 512; i++) {
+        #pragma HLS PIPELINE II=1
+        #pragma HLS dependence variable=cv_mem type=inter false
+        
+        internal_pkt pkt = in_fifo.read();
+        uint8_t local_chunk_idx = pkt.chunk_idx % 32;
+        
+        uint32_t cv_in[8];
+        #pragma HLS ARRAY_PARTITION variable=cv_in complete
+
+        if (pkt.flags & CHUNK_START) {
+            for (int j = 0; j < 8; j++) {
+            #pragma HLS UNROLL    
+                cv_in[j] = IV[j];
+            }
+        } else {
+            for (int j = 0; j < 8; j++) {
+            #pragma HLS UNROLL
+                cv_in[j] = cv_mem[local_chunk_idx][j];
+            }
+        }
+
+        uint32_t msg[16];
+        #pragma HLS ARRAY_PARTITION variable=msg complete
+
+        for (int j = 0; j < 16; j++) {
+        #pragma HLS UNROLL
+            msg[j] = pkt.data[j];
+        }
+
+        uint32_t res16[16];
+        #pragma HLS ARRAY_PARTITION variable=res16 complete
+
+        compress(cv_in, msg, pkt.chunk_idx, 64, pkt.flags, res16);
+
+        cv_vec_t out_cv;
+
+        for (int j = 0; j < 8; j++){
+            #pragma HLS UNROLL
+            out_cv[j] = res16[j];
+        }
+
+        if (pkt.flags & CHUNK_END) {
+            out_cv_fifo.write(out_cv);
+        } else {
+            cv_mem[local_chunk_idx] = out_cv;
+        }
+    }
+}
+
+void cv_pe(hls::stream<cv_vec_t>& in_cv_fifo_0,
+           hls::stream<cv_vec_t>& in_cv_fifo_1,
+           hls::stream<cv_vec_t>& in_cv_fifo_2,
+           hls::stream<cv_vec_t>& in_cv_fifo_3,
+           cv_vec_t* ext_out) {
+    /*
+    FIFO에서 바로 CV를 가져와서 stack에 push하고 pop하면 매번 30사이클(압축)을 기다려야 하지만,
+    32사이클 동안 한번에 가져다두고 진행하면 청크 두개씩 묶어서 하고, 그 다음 레벨 두개씩.. 이렇게 바로바로 진행 가능해서 더 빠르다
+    중요한 점은, 레벨별로는 후반에 가면 디펜던시 생기니까 outer loop는 파이프라이닝 하지 않는 것이 중요
+    */
+
+    cv_vec_t buf[128];
+    #pragma HLS ARRAY_PARTITION variable=buf cyclic factor=2
+
+    for (int i = 0; i < 32; i++) {
+        #pragma HLS PIPELINE II=1
+        buf[i] = in_cv_fifo_0.read();
+        buf[i+32] = in_cv_fifo_1.read();
+        buf[i+64] = in_cv_fifo_2.read();
+        buf[i+96] = in_cv_fifo_3.read();
+    }
+    for (int level = 0; level < 7; level++) {
+        int merging_cnt = (64 >> level); // 64, 32, 16, 8, 4, 2, 1, 이번 레벨에서 머지되는 카운트. 런타임 변수라 트립 카운트 추정 좀 불명확한듯
+        for (int i = 0; i < merging_cnt; i++) {
+            #pragma HLS PIPELINE II=1
+            #pragma HLS dependence variable=buf type=inter false // outer for문에는 pipeline이 없으니 iter false가 보장된다
+            #pragma HLS dependence variable=buf type=intra false // i=0일때 겹치는데 상관없으니
+            bool is_root = (level == 6);
+            uint32_t flag = is_root ? ROOT : 0;
+            parent_cv(buf[2*i], buf[2*i+1], flag, buf[i]);
+        }
+    }  
+    ext_out[0] = buf[0];
+}
+
+// 이게 사이클 수는 좀 더 줄긴하는데, 나중에 32개씩 많이 쏟아진다면 FIFO에 많이 쌓일수도? 512단위로
+// comp_pe에서보내는데 그것보다 좀 더 걸리니까..
+// 왜냐면 comp_pe처럼 매 사이클마다 압축 시작하는게 아니라 level이 루트쪽으로 갈수록 이전 level이
+// 완료되는걸 기다려야하니까 더 걸림
+// 사이클 수 주는 이유는 읽자마자 바로 압축하니까. 안기다리고..
+
+// 정리하면 FIFO 깊이 128정도로 늘리면서 FIFO로 하는게 맞는듯? 교수님 피드백 함 받아보던가 니가 검증
+// 
+// void cv_pe(hls::stream<cv_vec_t>& in_cv_fifo_0,
+//            hls::stream<cv_vec_t>& in_cv_fifo_1,
+//            hls::stream<cv_vec_t>& in_cv_fifo_2,
+//            hls::stream<cv_vec_t>& in_cv_fifo_3,
+//            cv_vec_t* ext_out) {
+//     // 중간 머지 결과만 기록하면 되므로 크기를 절반(64)으로 줄입니다.
+//     cv_vec_t buf[64];
+//     #pragma HLS ARRAY_PARTITION variable=buf cyclic factor=2
+
+//     // Level 0: 128개의 청크를 FIFO에서 바로 꺼내면서 병합 (64개로 압축)
+//     for (int i = 0; i < 64; i++) {
+//         #pragma HLS PIPELINE II=2 // 한 FIFO에서 두 번 읽으므로 II=2
+//         cv_vec_t left, right;
+//         if (i < 16) {
+//             left = in_cv_fifo_0.read();
+//             right = in_cv_fifo_0.read();
+//         } else if (i < 32) {
+//             left = in_cv_fifo_1.read();
+//             right = in_cv_fifo_1.read();
+//         } else if (i < 48) {
+//             left = in_cv_fifo_2.read();
+//             right = in_cv_fifo_2.read();
+//         } else {
+//             left = in_cv_fifo_3.read();
+//             right = in_cv_fifo_3.read();
+//         }
+//         parent_cv(left, right, 0, buf[i]);
+//     }
+
+//     // Level 1 ~ 6: buf에 남은 데이터들끼리 병합
+//     for (int level = 1; level < 7; level++) {
+//         int merging_cnt = (64 >> level); // 32, 16, 8, 4, 2, 1
+//         for (int i = 0; i < merging_cnt; i++) {
+//             #pragma HLS PIPELINE II=1
+//             #pragma HLS dependence variable=buf type=inter false
+//             #pragma HLS dependence variable=buf type=intra false
+//             bool is_root = (level == 6);
+//             uint32_t flag = is_root ? ROOT : 0;
+//             parent_cv(buf[2*i], buf[2*i+1], flag, buf[i]);
+//         }
+//     }   
+
+//     ext_out[0] = buf[0];
+// }
+
+
+
+void blake3_accelerator(const block_vec_t* host_data_in_0,
+            const block_vec_t* host_data_in_1,
+            const block_vec_t* host_data_in_2,
+            const block_vec_t* host_data_in_3,
+            cv_vec_t* host_hash_out) {
+    #pragma HLS INTERFACE m_axi port=host_data_in_0 depth=512 bundle=gmem0
+    #pragma HLS INTERFACE m_axi port=host_data_in_1 depth=512 bundle=gmem1
+    #pragma HLS INTERFACE m_axi port=host_data_in_2 depth=512 bundle=gmem2
+    #pragma HLS INTERFACE m_axi port=host_data_in_3 depth=512 bundle=gmem3
+    #pragma HLS INTERFACE m_axi port=host_hash_out  depth=1   bundle=gmem4
+
+    // uint32_t passes = num_chunks / (NUM_ENGINES * CHUNKS_PER_ENGINE); // 128청크당 1 pass
+
+    hls::stream<internal_pkt> disp_to_comp_0("disp_to_comp_0");
+    hls::stream<internal_pkt> disp_to_comp_1("disp_to_comp_1");
+    hls::stream<internal_pkt> disp_to_comp_2("disp_to_comp_2");
+    hls::stream<internal_pkt> disp_to_comp_3("disp_to_comp_3");
+
+    #pragma HLS STREAM variable=disp_to_comp_0 depth=4
+    #pragma HLS STREAM variable=disp_to_comp_1 depth=4
+    #pragma HLS STREAM variable=disp_to_comp_2 depth=4
+    #pragma HLS STREAM variable=disp_to_comp_3 depth=4
+
+    hls::stream<cv_vec_t> comp_to_cv_0("comp_to_cv_0");
+    hls::stream<cv_vec_t> comp_to_cv_1("comp_to_cv_1");
+    hls::stream<cv_vec_t> comp_to_cv_2("comp_to_cv_2");
+    hls::stream<cv_vec_t> comp_to_cv_3("comp_to_cv_3");
+
+    #pragma HLS STREAM variable=comp_to_cv_0 depth=32
+    #pragma HLS STREAM variable=comp_to_cv_1 depth=32
+    #pragma HLS STREAM variable=comp_to_cv_2 depth=32
+    #pragma HLS STREAM variable=comp_to_cv_3 depth=32
+
+    #pragma HLS DATAFLOW
+    dispatcher_pe(host_data_in_0, disp_to_comp_0, 0);
+    dispatcher_pe(host_data_in_1, disp_to_comp_1, 32);
+    dispatcher_pe(host_data_in_2, disp_to_comp_2, 64);
+    dispatcher_pe(host_data_in_3, disp_to_comp_3, 96);
+
+    comp_pe(disp_to_comp_0, comp_to_cv_0);
+    comp_pe(disp_to_comp_1, comp_to_cv_1);
+    comp_pe(disp_to_comp_2, comp_to_cv_2);
+    comp_pe(disp_to_comp_3, comp_to_cv_3);
+    
+    cv_pe(comp_to_cv_0, comp_to_cv_1, comp_to_cv_2, comp_to_cv_3, host_hash_out);
+}
